@@ -1,0 +1,28 @@
+# Test VaultSecret that demonstrates valid lookup usage within the same namespace
+# This test should SUCCEED with the security fix in place
+# The lookup function allows access to resources in the same namespace
+apiVersion: redhatcop.redhat.io/v1alpha1
+kind: VaultSecret
+metadata:
+  name: lookup-valid-test
+  namespace: test-namespace
+spec:
+  refreshPeriod: 1m0s
+  vaultSecretDefinitions:
+    - authentication:
+        path: kubernetes
+        role: test-role
+        serviceAccount:
+          name: default
+      name: vaultsecret
+      path: test/kv/data
+  output:
+    name: lookup-output-valid
+    stringData:
+      # This should work: looking up ConfigMap in same namespace
+      config_data: '{{ (lookup "v1" "ConfigMap" "test-namespace" "app-config").data }}'
+      # This should work: looking up Secret in same namespace (if RBAC allows)
+      secret_data: '{{ (lookup "v1" "Secret" "test-namespace" "app-secret").data }}'
+      # Vault secret data
+      vault_data: '{{ .vaultsecret.password }}'
+    type: Opaque

@@ -132,6 +132,47 @@ Any manual data change or deletion of the K8s Secret owned by a VaultSecret CR w
   - `labels` are any k8s Secret [labels](http://kubernetes.io/docs/user-guide/labels) to include.
   - `annotations` are any k8s Secret [annotations](http://kubernetes.io/docs/user-guide/annotations) to include.
 
+### Security Considerations for the lookup Function
+
+The `lookup` function is available in VaultSecret templates to query Kubernetes resources at runtime. For security purposes, the lookup function operates with the following restrictions:
+
+1. **Service Account Impersonation**: The lookup function runs with the permissions of the service account specified in the `authentication.serviceAccount` field of the **first** VaultSecretDefinition in the `vaultSecretDefinitions` array. This prevents privilege escalation by ensuring the lookup only has access to resources that the specified service account can access.
+   
+   **Important considerations**:
+   - If your VaultSecret has multiple VaultSecretDefinitions with different service accounts, only the FIRST one's service account is used for ALL lookup calls in the template. Plan your RBAC accordingly or use separate VaultSecrets if different lookups require different permissions.
+   - If no VaultSecretDefinitions are configured (empty array), the lookup function defaults to using the `default` service account in the VaultSecret's namespace. Ensure this service account has appropriate RBAC permissions for any resources you need to look up.
+
+2. **Namespace Restriction**: The lookup function can only access namespaced resources in the same namespace as the VaultSecret itself. Any attempt to access resources in a different namespace will be rejected with an error.
+
+3. **Cluster-Scoped Resources**: Cluster-scoped resources (e.g., ClusterRoles, Nodes, Namespaces) can be looked up by passing an empty string for the namespace parameter: `(lookup "rbac.authorization.k8s.io/v1" "ClusterRole" "" "admin")`. Access is still subject to the impersonated service account's RBAC permissions.
+
+**Example of secure lookup usage**:
+
+```yaml
+apiVersion: redhatcop.redhat.io/v1alpha1
+kind: VaultSecret
+metadata:
+  name: example-with-lookup
+  namespace: my-namespace
+spec:
+  vaultSecretDefinitions:
+    - authentication:
+        path: kubernetes
+        role: secret-reader
+        serviceAccount:
+          name: my-service-account  # This SA's permissions are used for lookup
+      name: vaultsecret
+      path: test/kv/data
+  output:
+    name: output-secret
+    stringData:
+      # This lookup will use my-service-account's permissions
+      # and can only access Secrets in my-namespace
+      config: '{{ .vaultsecret.data }} - {{ (lookup "v1" "Secret" "my-namespace" "config").data.key }}'
+```
+
+**Important**: Ensure that the service account referenced in the first VaultSecretDefinition has only the minimum necessary RBAC permissions required for your use case. The service account should not have cluster-wide permissions unless absolutely necessary.
+
 Example CR for Key/Value Vault Secrets with `refreshPeriod`...
 
 ```yaml

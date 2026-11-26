@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/Masterminds/sprig/v3"
@@ -40,7 +41,10 @@ import (
 )
 
 // AdvancedTemplateFuncMap to add Sprig and additional templating functions
-func AdvancedTemplateFuncMap(config *rest.Config, logger logr.Logger) template.FuncMap {
+// namespace and serviceAccount are used to create an impersonated client for the lookup function
+// to prevent privilege escalation. The lookup function will only be able to access resources
+// in the specified namespace using the permissions of the specified service account.
+func AdvancedTemplateFuncMap(config *rest.Config, logger logr.Logger, namespace string, serviceAccount string) template.FuncMap {
 	f := sprig.HermeticTxtFuncMap()
 	// Removed these functions from the core Sprig package for security concerns
 	delete(f, "env")
@@ -66,7 +70,8 @@ func AdvancedTemplateFuncMap(config *rest.Config, logger logr.Logger) template.F
 	}
 
 	// Adding additional functionality found in Helm
-	f["lookup"] = NewLookupFunction(config, logger)
+	// The lookup function uses an impersonated client to prevent privilege escalation
+	f["lookup"] = NewLookupFunction(config, logger, namespace, serviceAccount)
 
 	// Add the `required` function here so we can use lintMode
 	f["required"] = func(warn string, val any) (any, error) {
@@ -185,12 +190,49 @@ func fromJSONArray(str string) []any {
 
 type lookupFunc = func(apiversion string, resource string, namespace string, name string) (map[string]any, error)
 
-// NewLookupFunction get information at runtime from cluster
-func NewLookupFunction(config *rest.Config, logger logr.Logger) lookupFunc {
+// NewLookupFunction get information at runtime from cluster using an impersonated client
+// The impersonation restricts the lookup to only access resources that the specified service account
+// in the specified namespace can access, preventing privilege escalation.
+func NewLookupFunction(config *rest.Config, logger logr.Logger, vaultSecretNamespace string, serviceAccountName string) lookupFunc {
 	return func(apiversion string, resource string, namespace string, name string) (map[string]any, error) {
 		var client dynamic.ResourceInterface
-		ctx := context.TODO()
-		ctx = vaultutils.ContextWithRestConfig(ctx, config)
+
+		// Validate required parameters
+		if vaultSecretNamespace == "" || serviceAccountName == "" {
+			err := fmt.Errorf("lookup function requires non-empty namespace and service account parameters")
+			logger.Error(err, "invalid lookup function configuration", "namespace", vaultSecretNamespace, "serviceAccount", serviceAccountName)
+			return map[string]any{}, err
+		}
+
+		// Create context with timeout to prevent hanging on slow or unavailable API server
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		// Security: Reject attempts to lookup resources outside the VaultSecret's namespace
+		// This prevents a VaultSecret in namespace A from accessing Secrets in namespace B
+		if namespace != "" && namespace != vaultSecretNamespace {
+			err := fmt.Errorf("lookup can only access resources in the same namespace as the VaultSecret (%s), attempted to access namespace: %s. The lookup function uses the service account '%s' and cannot access other namespaces. See docs/secret-management.md for security considerations", vaultSecretNamespace, namespace, serviceAccountName)
+			logger.Error(err, "denied cross-namespace lookup attempt", "fromNamespace", vaultSecretNamespace, "toNamespace", namespace, "serviceAccount", serviceAccountName)
+			return map[string]any{}, err
+		}
+
+		// Create an impersonated config that runs with the permissions of the service account
+		// specified in the VaultSecret's authentication section
+		impersonatedConfig := rest.CopyConfig(config)
+		if impersonatedConfig == nil {
+			err := fmt.Errorf("failed to copy REST config for impersonation")
+			logger.Error(err, "rest config copy failed")
+			return map[string]any{}, err
+		}
+
+		impersonatedConfig.Impersonate = rest.ImpersonationConfig{
+			UserName: fmt.Sprintf("system:serviceaccount:%s:%s", vaultSecretNamespace, serviceAccountName),
+		}
+
+		// Audit log for security monitoring
+		logger.Info("using impersonated client for lookup", "serviceAccount", serviceAccountName, "namespace", vaultSecretNamespace, "targetResource", resource)
+
+		ctx = vaultutils.ContextWithRestConfig(ctx, impersonatedConfig)
 		ctx = log.IntoContext(ctx, logger.WithName("lookup function"))
 		c, namespaced, err := GetDynamicClientForGVK(ctx, schema.FromAPIVersionAndKind(apiversion, resource))
 		if err != nil {

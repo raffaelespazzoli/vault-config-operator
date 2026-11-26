@@ -1,0 +1,27 @@
+# Test VaultSecret that attempts to use lookup to access secrets in other namespaces
+# This test should FAIL with the security fix in place (GHSA-99p2-gffr-q8rj)
+# The lookup function should reject cross-namespace access
+apiVersion: redhatcop.redhat.io/v1alpha1
+kind: VaultSecret
+metadata:
+  name: lookup-security-test
+  namespace: test-namespace
+spec:
+  refreshPeriod: 1m0s
+  vaultSecretDefinitions:
+    - authentication:
+        path: kubernetes
+        role: test-role
+        serviceAccount:
+          name: default
+      name: testsecret
+      path: test/kv/data
+  output:
+    name: lookup-output
+    stringData:
+      # This should work: looking up in same namespace
+      same_namespace: '{{ (lookup "v1" "Secret" "test-namespace" "allowed-secret").data }}'
+      # This should FAIL: attempting to look up in a different namespace
+      # With the fix, this will cause an error during template rendering
+      cross_namespace: '{{ (lookup "v1" "Secret" "kube-system" "forbidden-secret").data }}'
+    type: Opaque

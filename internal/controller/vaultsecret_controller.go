@@ -167,10 +167,24 @@ func (r *VaultSecretReconciler) manageCleanUpLogic(context context.Context, inst
 
 func (r *VaultSecretReconciler) formatK8sSecret(instance *redhatcopv1alpha1.VaultSecret, data any) (*corev1.Secret, error) {
 
+	// Security: Extract the service account from the first VaultSecretDefinition
+	// to use for impersonation in the lookup function. This prevents privilege escalation
+	// by ensuring the lookup function only has the permissions of the specified service account.
+	//
+	// If no VaultSecretDefinitions are configured, falls back to "default" service account.
+	// This maintains backward compatibility with VaultSecrets that only use static templates
+	// without Vault secret retrieval. Users should ensure the "default" service account has
+	// appropriate RBAC permissions if using lookup in templates.
+	namespace := instance.Namespace
+	serviceAccount := "default"
+	if len(instance.Spec.VaultSecretDefinitions) > 0 {
+		serviceAccount = instance.Spec.VaultSecretDefinitions[0].Authentication.GetServiceAccountName()
+	}
+
 	bytesData := make(map[string][]byte)
 	for k, v := range instance.Spec.TemplatizedK8sSecret.StringData {
 
-		tpl, err := template.New("").Funcs(vaultresourcecontroller.AdvancedTemplateFuncMap(r.GetRestConfig(), r.Log)).Parse(v)
+		tpl, err := template.New("").Funcs(vaultresourcecontroller.AdvancedTemplateFuncMap(r.GetRestConfig(), r.Log, namespace, serviceAccount)).Parse(v)
 		if err != nil {
 			r.Log.Error(err, "unable to create template", "instance", instance)
 			return nil, err
